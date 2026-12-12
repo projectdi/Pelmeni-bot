@@ -11,11 +11,11 @@ TZ = ZoneInfo(os.getenv("TZ_NAME", "America/Los_Angeles"))
 FINAL_STATUSES = ("done", "canceled")
 
 STATUSES = {
-    "new": "🆕 Новый",
-    "accepted": "👨‍🍳 Готовится",
-    "delivering": "🚚 В пути",
-    "done": "✅ Доставлен",
-    "canceled": "❌ Отменён",
+    "new": "🆕 New (Новый)",
+    "accepted": "👨‍🍳 Preparing (Готовится)",
+    "delivering": "🚚 On the way (В пути)",
+    "done": "✅ Delivered (Доставлен)",
+    "canceled": "❌ Canceled (Отменён)",
 }
 
 

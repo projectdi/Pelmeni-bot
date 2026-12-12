@@ -118,30 +118,33 @@ def test_full_order_and_admin(env):
         h, patches = await make(bot_module)
         try:
             await h.text("/start")
-            assert "Пельмени ЛА" in h.last()
+            assert "Pelmeni LA" in h.last() and "Пельмени ЛА" in h.last()
             await h.text(bot_module.BTN_INFO)
             assert "555-0123" in h.last() and "1488" not in h.last()
 
-            for _ in range(2):
+            await h.press("inc:classic")
+            await h.press("checkout")                             # $12 < минимума $40
+            assert db.get_order(1) is None
+            for _ in range(3):
                 await h.press("inc:classic")
             await h.press("checkout")
             await h.text("Иван")
             await h.contact("+15550001111", user_id=999)          # чужой контакт
-            assert "собственный" in h.last()
+            assert "own number" in h.last()
             await h.contact("15550001111", user_id=CLIENT.id)
             await h.text("1234 Sunset Blvd, Los Angeles")
             await h.text(bot_module.BTN_SKIP)
-            assert "Проверь заказ" in h.last()
+            assert "review your order" in h.last() and "4 lb" in h.last()
 
             await h.press("inc:classic")                          # поменял корзину посреди оформления
             await h.text(bot_module.BTN_CONFIRM)
-            assert "изменилась" in "".join(t for _, t, _ in h.sent[-2:])
+            assert "cart changed" in "".join(t for _, t, _ in h.sent[-2:])
             await h.text(bot_module.BTN_CONFIRM)
-            assert "Заказ №1 принят" in h.last()
+            assert "Order #1 received" in h.last()
 
             order = db.get_order(1)
-            assert order["total"] == 12 * 3 + 5 and order["phone"] == "+15550001111"
-            assert "НОВЫЙ ЗАКАЗ" in h.last(ADMIN)
+            assert order["total"] == 12 * 5 and order["delivery"] == 0 and order["phone"] == "+15550001111"
+            assert "NEW ORDER" in h.last(ADMIN) and "5 lb" in h.last(ADMIN)
 
             admin_chat = Chat(ADMIN, "supergroup")
             await h.press("adm:1:done", user=ADMIN_USER, chat=admin_chat)
@@ -149,10 +152,10 @@ def test_full_order_and_admin(env):
             # кнопки остаются — можно откатить ошибочный статус
             await h.press("adm:1:accepted", user=ADMIN_USER, chat=admin_chat)
             assert db.get_order(1)["status"] == "accepted"
-            assert "Готовится" in h.last()
+            assert "Preparing" in h.last()
 
             await h.text("/admin", user=ADMIN_USER, chat=admin_chat)
-            assert "Заказ №1" in h.last(ADMIN)
+            assert "Order #1" in h.last(ADMIN)
         finally:
             await finish(h, patches)
 
@@ -169,7 +172,9 @@ def test_edited_and_group_messages_are_ignored(env):
             await h.text("спасибо", user=ADMIN_USER, chat=Chat(ADMIN, "supergroup"))
             assert h.sent == []                                   # ни ошибок, ни «Не понял»
             await h.text("/nope")
-            assert "Нет такой команды" in h.last()
+            assert "Unknown command" in h.last()
+            await h.text("🛍 Каталог")                          # старая русская кнопка
+            assert "Menu updated" in h.last()
         finally:
             await finish(h, patches)
 
