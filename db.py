@@ -2,8 +2,13 @@ import json
 import os
 import sqlite3
 from datetime import datetime
+from zoneinfo import ZoneInfo
 
 DB_PATH = os.getenv("DB_PATH", "orders.db")
+# Время заказов пишем по часовому поясу магазина, а не сервера (на хостинге обычно UTC)
+TZ = ZoneInfo(os.getenv("TZ_NAME", "America/Los_Angeles"))
+
+FINAL_STATUSES = ("done", "canceled")
 
 STATUSES = {
     "new": "🆕 Новый",
@@ -54,7 +59,7 @@ def create_order(user_id, username, name, phone, address, comment, items, subtot
             """,
             (user_id, username, name, phone, address, comment,
              json.dumps(items, ensure_ascii=False), subtotal, delivery, total,
-             datetime.now().strftime("%Y-%m-%d %H:%M")),
+             datetime.now(TZ).strftime("%Y-%m-%d %H:%M")),
         )
         return cur.lastrowid
 
@@ -69,6 +74,17 @@ def user_orders(user_id: int, limit: int = 5) -> list[dict]:
     with _connect() as conn:
         rows = conn.execute(
             "SELECT * FROM orders WHERE user_id = ? ORDER BY id DESC LIMIT ?", (user_id, limit)
+        ).fetchall()
+    return [_to_dict(r) for r in rows]
+
+
+def active_orders(limit: int = 20) -> list[dict]:
+    """Незакрытые заказы — для админа."""
+    placeholders = ", ".join("?" for _ in FINAL_STATUSES)
+    with _connect() as conn:
+        rows = conn.execute(
+            f"SELECT * FROM orders WHERE status NOT IN ({placeholders}) ORDER BY id DESC LIMIT ?",
+            (*FINAL_STATUSES, limit),
         ).fetchall()
     return [_to_dict(r) for r in rows]
 

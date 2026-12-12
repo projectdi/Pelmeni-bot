@@ -2,6 +2,7 @@ import html
 import logging
 import os
 import re
+import traceback
 import warnings
 
 from telegram import (
@@ -25,6 +26,12 @@ from telegram.ext import (
 )
 from telegram.warnings import PTBUserWarning
 
+try:  # необязательно: подхватываем переменные из файла .env, если он есть
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
+
 import db
 from catalog import (
     CATEGORIES,
@@ -43,11 +50,18 @@ if not TOKEN:
 
 # Чат, куда падают новые заказы (твой user id или id группы). Узнать свой id: @userinfobot
 ADMIN_CHAT_ID = int(os.getenv("ADMIN_CHAT_ID", "0")) or None
+# Телефон магазина для раздела «Инфо». Пока тестовый (555-01xx — зарезервированные
+# в США «киношные» номера), настоящий задаётся переменной SHOP_PHONE.
+SHOP_PHONE = os.getenv("SHOP_PHONE", "+1 (424) 555-0123").strip()
 
 logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
 # ConversationHandler ругается на CallbackQueryHandler при per_message=False — нам так и надо
-warnings.filterwarnings("ignore", category=PTBUserWarning)
+warnings.filterwarnings("ignore", message=".*per_message.*", category=PTBUserWarning)
+
+# Покупательские обработчики работают только в личке и только на новые сообщения
+# (не на отредактированные — там update.message пустой, и бот падал).
+PRIVATE = filters.ChatType.PRIVATE & filters.UpdateType.MESSAGE
 
 # Кнопки главного меню
 BTN_CATALOG = "🛍 Каталог"
@@ -201,10 +215,11 @@ def order_text(order: dict, for_admin: bool = False) -> str:
     return "\n".join(lines)
 
 
-def admin_keyboard(order_id: int) -> InlineKeyboardMarkup:
+def admin_keyboard(order_id: int, current: str = "new") -> InlineKeyboardMarkup:
+    # Показываем все статусы, кроме текущего: так можно исправить случайное нажатие
     buttons = [InlineKeyboardButton(title, callback_data=f"adm:{order_id}:{status}")
-               for status, title in db.STATUSES.items() if status != "new"]
-    return InlineKeyboardMarkup([buttons[:2], buttons[2:]])
+               for status, title in db.STATUSES.items() if status not in ("new", current)]
+    return InlineKeyboardMarkup([buttons[i:i + 2] for i in range(0, len(buttons), 2)])
 
 
 # === ГЛАВНОЕ МЕНЮ ===
@@ -217,16 +232,19 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def show_info(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
-        "ℹ <b>Информация</b>\n\n"
-        f"🚚 Доставка по LA — <b>{money(DELIVERY_PRICE)}</b>, от {money(FREE_DELIVERY_FROM)} — бесплатно\n"
-        f"🛒 Минимальный заказ — {money(MIN_ORDER)}\n"
-        "⏳ Готовим и везём ~2 часа\n"
-        "📞 +1 (424) 666-1488\n"
-        "💳 Оплата при получении (наличные / карта)\n"
+    lines = [
+        "ℹ <b>Информация</b>\n",
+        f"🚚 Доставка по LA — <b>{money(DELIVERY_PRICE)}</b>, от {money(FREE_DELIVERY_FROM)} — бесплатно",
+        f"🛒 Минимальный заказ — {money(MIN_ORDER)}",
+        "⏳ Готовим и везём ~2 часа",
+    ]
+    if SHOP_PHONE:
+        lines.append(f"📞 {html.escape(SHOP_PHONE)}")
+    lines += [
+        "💳 Оплата при получении (наличные / карта)",
         "❄ Пельмени замороженные — храни в морозилке до 3 месяцев",
-        parse_mode=ParseMode.HTML,
-    )
+    ]
+    await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
 
 
 async def show_catalog(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -244,12 +262,23 @@ async def show_orders(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not orders:
         await update.message.reply_text("📦 У тебя пока нет заказов. Самое время исправить 😉")
         return
-    text = "\n\n➖➖➖➖➖\n\n".join(order_text(o) for o in orders)
+    # Telegram режет сообщения длиннее 4096 символов — добавляем заказы, пока влезают
+    text = ""
+    for o in orders:
+        part = order_text(o)
+        candidate = f"{text}\n\n➖➖➖➖➖\n\n{part}" if text else part
+        if len(candidate) > 4000:
+            break
+        text = candidate
     await update.message.reply_text(text, parse_mode=ParseMode.HTML)
 
 
 async def unknown(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("🤔 Не понял. Пользуйся кнопками внизу 👇", reply_markup=MAIN_MENU)
+
+
+async def unknown_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text("🤔 Нет такой команды. Есть /catalog, /cart, /orders, /info")
 
 
 # === INLINE-КНОПКИ КАТАЛОГА И КОРЗИНЫ ===
@@ -355,7 +384,11 @@ async def checkout_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def checkout_phone(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.message.contact:
-        phone = update.message.contact.phone_number
+        contact = update.message.contact
+        if contact.user_id and contact.user_id != update.effective_user.id:
+            await update.message.reply_text("Нужен твой собственный номер 🙂 Нажми кнопку или напиши номер:")
+            return PHONE
+        phone = contact.phone_number
         if not phone.startswith("+"):
             phone = "+" + phone
     else:
@@ -389,8 +422,14 @@ async def checkout_comment(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = update.message.text.strip()
     context.user_data["checkout"]["comment"] = "" if text == BTN_SKIP else text[:500]
 
+    return await send_summary(update, context)
+
+
+async def send_summary(update: Update, context: ContextTypes.DEFAULT_TYPE):
     co = context.user_data["checkout"]
     cart = get_cart(context)
+    # Запоминаем корзину, которую клиент увидел, — подтверждать будем именно её
+    co["cart_snapshot"] = dict(cart)
     summary = cart_text(cart).replace("🛒 <b>Твоя корзина:</b>", "🧾 <b>Проверь заказ:</b>")
     summary += (
         f"\n\n👤 {html.escape(co['name'])}\n"
@@ -411,6 +450,11 @@ async def checkout_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not cart or not co:
         await update.message.reply_text("Корзина пуста — нечего оформлять.", reply_markup=MAIN_MENU)
         return ConversationHandler.END
+    if co.get("cart_snapshot") != cart:
+        # Корзину поменяли кнопками ➕/➖, пока шло оформление — показываем сводку заново
+        context.user_data["checkout"] = co
+        await update.message.reply_text("⚠ Корзина изменилась, пока ты оформлял заказ. Проверь ещё раз:")
+        return await send_summary(update, context)
     subtotal, delivery, total = cart_totals(cart)
     if subtotal < MIN_ORDER:
         await update.message.reply_text(f"Минимальный заказ — {money(MIN_ORDER)}. Добавь ещё товаров в корзину.",
@@ -437,7 +481,7 @@ async def checkout_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if ADMIN_CHAT_ID:
         try:
             await context.bot.send_message(ADMIN_CHAT_ID, "🔔 <b>НОВЫЙ ЗАКАЗ</b>\n\n" + order_text(order, for_admin=True),
-                                           parse_mode=ParseMode.HTML, reply_markup=admin_keyboard(order_id))
+                                           parse_mode=ParseMode.HTML, reply_markup=admin_keyboard(order_id, order["status"]))
         except Exception:
             logging.exception("Не удалось отправить заказ №%s админу", order_id)
     return ConversationHandler.END
@@ -473,8 +517,7 @@ async def on_admin_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     db.set_status(order["id"], status)
     order["status"] = status
     await query.answer(f"Статус: {db.STATUSES[status]}")
-    final = status in ("done", "canceled")
-    await safe_edit(query, order_text(order, for_admin=True), None if final else admin_keyboard(order["id"]))
+    await safe_edit(query, order_text(order, for_admin=True), admin_keyboard(order["id"], status))
 
     try:
         await context.bot.send_message(order["user_id"],
@@ -484,38 +527,71 @@ async def on_admin_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         logging.exception("Не удалось уведомить клиента о заказе №%s", order["id"])
 
 
+async def admin_orders(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/admin в админ-чате — список незакрытых заказов с кнопками статусов."""
+    if not ADMIN_CHAT_ID or update.effective_chat.id != ADMIN_CHAT_ID:
+        return
+    orders = db.active_orders()
+    if not orders:
+        await update.message.reply_text("✨ Открытых заказов нет")
+        return
+    for order in reversed(orders):
+        await update.message.reply_text(order_text(order, for_admin=True), parse_mode=ParseMode.HTML,
+                                        reply_markup=admin_keyboard(order["id"], order["status"]))
+
+
+async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE):
+    logging.error("Ошибка при обработке апдейта", exc_info=context.error)
+    if isinstance(update, Update) and update.effective_chat and update.effective_chat.type == "private":
+        try:
+            await context.bot.send_message(update.effective_chat.id,
+                                           "😔 Что-то пошло не так. Попробуй ещё раз или нажми /start")
+        except Exception:
+            pass
+    if ADMIN_CHAT_ID:
+        tb = "".join(traceback.format_exception(None, context.error, context.error.__traceback__))
+        try:
+            await context.bot.send_message(ADMIN_CHAT_ID, f"⚠ Ошибка в боте:\n<pre>{html.escape(tb[-3500:])}</pre>",
+                                           parse_mode=ParseMode.HTML)
+        except Exception:
+            logging.exception("Не удалось отправить ошибку админу")
+
+
 # === ЗАПУСК ===
-def main():
+def build_app() -> Application:
     db.init_db()
-    persistence = PicklePersistence(filepath=os.getenv("STATE_PATH", "bot_state.pickle"))
+    # update_interval=10: корзины сбрасываются на диск каждые 10 секунд, а не раз в минуту
+    persistence = PicklePersistence(filepath=os.getenv("STATE_PATH", "bot_state.pickle"), update_interval=10)
     app = Application.builder().token(TOKEN).persistence(persistence).build()
 
-    text_btn = lambda label: filters.Text([label])  # noqa: E731
+    text_btn = lambda label: PRIVATE & filters.Text([label])  # noqa: E731
+    cmd = lambda name, cb: CommandHandler(name, cb, filters=PRIVATE)  # noqa: E731
+    step_text = PRIVATE & filters.TEXT & ~filters.COMMAND & ~filters.Text([BTN_CANCEL])
 
     checkout = ConversationHandler(
         entry_points=[CallbackQueryHandler(checkout_start, pattern="^checkout$")],
         states={
-            NAME: [MessageHandler(filters.TEXT & ~filters.COMMAND & ~text_btn(BTN_CANCEL), checkout_name)],
-            PHONE: [MessageHandler((filters.CONTACT | filters.TEXT) & ~filters.COMMAND & ~text_btn(BTN_CANCEL),
-                                   checkout_phone)],
-            ADDRESS: [MessageHandler(filters.TEXT & ~filters.COMMAND & ~text_btn(BTN_CANCEL), checkout_address)],
-            COMMENT: [MessageHandler(filters.TEXT & ~filters.COMMAND & ~text_btn(BTN_CANCEL), checkout_comment)],
+            NAME: [MessageHandler(step_text, checkout_name)],
+            PHONE: [MessageHandler((PRIVATE & filters.CONTACT) | step_text, checkout_phone)],
+            ADDRESS: [MessageHandler(step_text, checkout_address)],
+            COMMENT: [MessageHandler(step_text, checkout_comment)],
             CONFIRM: [MessageHandler(text_btn(BTN_CONFIRM), checkout_confirm),
-                      MessageHandler(filters.TEXT & ~filters.COMMAND & ~text_btn(BTN_CANCEL), checkout_confirm_hint)],
+                      MessageHandler(step_text, checkout_confirm_hint)],
         },
-        fallbacks=[CommandHandler("cancel", checkout_cancel), MessageHandler(text_btn(BTN_CANCEL), checkout_cancel),
-                   CommandHandler("start", checkout_cancel)],
+        fallbacks=[cmd("cancel", checkout_cancel), MessageHandler(text_btn(BTN_CANCEL), checkout_cancel),
+                   cmd("start", checkout_cancel)],
         name="checkout",
         persistent=True,
         allow_reentry=True,
     )
 
     app.add_handler(checkout)
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("catalog", show_catalog))
-    app.add_handler(CommandHandler("cart", show_cart))
-    app.add_handler(CommandHandler("orders", show_orders))
-    app.add_handler(CommandHandler("info", show_info))
+    app.add_handler(cmd("start", start))
+    app.add_handler(cmd("catalog", show_catalog))
+    app.add_handler(cmd("cart", show_cart))
+    app.add_handler(cmd("orders", show_orders))
+    app.add_handler(cmd("info", show_info))
+    app.add_handler(CommandHandler("admin", admin_orders, filters=filters.UpdateType.MESSAGE))
     app.add_handler(MessageHandler(text_btn(BTN_CATALOG), show_catalog))
     app.add_handler(MessageHandler(text_btn(BTN_CART), show_cart))
     app.add_handler(MessageHandler(text_btn(BTN_ORDERS), show_orders))
@@ -523,10 +599,17 @@ def main():
     app.add_handler(MessageHandler(text_btn(BTN_CANCEL), start))
     app.add_handler(CallbackQueryHandler(on_admin_button, pattern=r"^adm:"))
     app.add_handler(CallbackQueryHandler(on_button))
-    app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, unknown))
+    app.add_handler(MessageHandler(PRIVATE & filters.COMMAND, unknown_command))
+    app.add_handler(MessageHandler(PRIVATE & ~filters.COMMAND, unknown))
+    app.add_error_handler(on_error)
+    return app
 
+
+def main():
+    app = build_app()
     print("🚀 Магазин «Пельмени ЛА» запущен!")
-    app.run_polling(allowed_updates=Update.ALL_TYPES)
+    # Отредактированные сообщения и прочие типы апдейтов боту не нужны
+    app.run_polling(allowed_updates=[Update.MESSAGE, Update.CALLBACK_QUERY])
 
 
 if __name__ == "__main__":
