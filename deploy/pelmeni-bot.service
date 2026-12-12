@@ -1,0 +1,17 @@
+# systemd-служба: бот работает постоянно и сам перезапускается после сбоя или перезагрузки.
+# Установка — см. deploy/install.sh или README.
+[Unit]
+Description=Pelmeni LA Telegram bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=pelmeni
+WorkingDirectory=/opt/pelmeni-bot
+EnvironmentFile=/opt/pelmeni-bot/.env
+ExecStart=/opt/pelmeni-bot/venv/bin/python Bot.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
