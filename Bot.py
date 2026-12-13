@@ -13,7 +13,7 @@ from telegram import (
     Update,
 )
 from telegram.constants import ParseMode
-from telegram.error import BadRequest
+from telegram.error import BadRequest, NetworkError, TimedOut
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -613,6 +613,11 @@ async def admin_orders(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE):
+    # Кратковременные сбои связи с Telegram (Bad Gateway, таймауты) бот переживает сам:
+    # библиотека повторяет запрос. Админа ими не беспокоим, только пишем в лог.
+    if isinstance(context.error, (NetworkError, TimedOut)):
+        logging.warning("Сбой связи с Telegram, бот повторит запрос: %s", context.error)
+        return
     logging.error("Ошибка при обработке апдейта", exc_info=context.error)
     if isinstance(update, Update) and update.effective_chat and update.effective_chat.type == "private":
         try:

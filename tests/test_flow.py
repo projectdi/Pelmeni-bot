@@ -188,3 +188,21 @@ def test_order_time_in_shop_timezone(env):
     created = dt.datetime.strptime(db.get_order(oid)["created_at"], "%Y-%m-%d %H:%M")
     la_now = dt.datetime.now(db.TZ).replace(tzinfo=None)
     assert abs((la_now - created).total_seconds()) < 120
+
+
+def test_network_errors_do_not_spam_admin(env):
+    bot_module, _ = env
+    from types import SimpleNamespace
+    from telegram.error import NetworkError
+
+    async def scenario():
+        h, patches = await make(bot_module)
+        try:
+            await bot_module.on_error(None, SimpleNamespace(error=NetworkError("Bad Gateway"), bot=h.app.bot))
+            assert h.sent == []
+            await bot_module.on_error(None, SimpleNamespace(error=ValueError("boom"), bot=h.app.bot))
+            assert "boom" in h.last(ADMIN)
+        finally:
+            await finish(h, patches)
+
+    run(scenario())
